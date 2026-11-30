@@ -33,7 +33,8 @@ struct CertlessPairExchangeTests {
         let attempt = try await exchange.prepare(
             host: "127.0.0.1",
             port: port,
-            caFingerprintBytes: try Self.caCertificateFingerprintPrefix(bundle: fixture)
+            caFingerprintBytes: try Self.caCertificateFingerprintPrefix(bundle: fixture),
+            unpinnedInterface: false
         )
         let response = try await attempt.send(requestBytes: request)
         await attempt.close()
@@ -49,6 +50,71 @@ struct CertlessPairExchangeTests {
         #expect(json["csr"] == "csr-pem")
         #expect(json["device_label"] == "test phone")
         #expect(json["nonce"] == nil)
+    }
+
+    // proto/session.md § 7: an alert read after the client confirmed the journal and sent its
+    // Finished is the journal's own. A journal with no pairing window open demands a client
+    // certificate, which a pairing device does not have yet. Falsified by a client that reports
+    // that refusal as a connection that failed or dropped, on any run.
+    @Test func aJournalDemandingAClientCertificateReadsAsNoPairingWindowEveryRun() async throws {
+        var endings: [String: Int] = [:]
+        for _ in 0..<25 {
+            let fixture = try TestCA.make()
+            let server = TLSEchoServer(bundle: fixture, mode: .mux)
+            try await server.start()
+            let ending = await Self.pairEnding(port: await server.port, bundle: fixture)
+            endings[ending, default: 0] += 1
+            await server.stop()
+        }
+        #expect(endings == ["\(CertlessPairError.pairingWindowClosed)": 25], "\(endings)")
+    }
+
+    // The negative twin. Falsified by reading a journal that completes the handshake and then
+    // closes without an alert as a closed pairing window: it said nothing.
+    @Test func aJournalThatClosesWithoutAnAlertIsNotAClosedPairingWindow() async throws {
+        var endings: [String: Int] = [:]
+        for _ in 0..<25 {
+            let fixture = try TestCA.make()
+            let server = TLSEchoServer(bundle: fixture, requiresClientCertificate: false, mode: .closeAfterHandshake)
+            try await server.start()
+            let ending = await Self.pairEnding(port: await server.port, bundle: fixture)
+            endings[ending, default: 0] += 1
+            await server.stop()
+        }
+        #expect(endings["\(CertlessPairError.pairingWindowClosed)"] == nil, "\(endings)")
+        #expect(endings["paired"] == nil, "\(endings)")
+    }
+
+    // Only the status Network.framework gives certificate required (116) is the closed-window
+    // refusal. Falsified by reading any other alert the journal sends, or a failure that is not
+    // a received alert, as a closed pairing window.
+    @Test func onlyTheCertificateRequiredAlertIsAClosedPairingWindow() {
+        #expect(CertlessPairExchange.isCertificateRequiredAlert(TLSPeerAlert(status: errSSLPeerCertUnknown)))
+        for status in [errSSLPeerAccessDenied, errSSLPeerInternalError, errSSLPeerHandshakeFail, errSSLFatalAlert] {
+            #expect(!CertlessPairExchange.isCertificateRequiredAlert(TLSPeerAlert(status: status)), "status \(status)")
+        }
+        #expect(!CertlessPairExchange.isCertificateRequiredAlert(InnerTLSError.receiveFailed("closed")))
+        #expect(!CertlessPairExchange.isCertificateRequiredAlert(CertlessPairError.closedBeforeStatus))
+    }
+
+    private static func pairEnding(port: Int, bundle: TestCA.Bundle) async -> String {
+        do {
+            let attempt = try await CertlessPairExchange().prepare(
+                host: "127.0.0.1",
+                port: port,
+                caFingerprintBytes: try caCertificateFingerprintPrefix(bundle: bundle),
+                unpinnedInterface: false
+            )
+            defer { Task { await attempt.close() } }
+            _ = try await attempt.send(requestBytes: CertlessPairExchange.encodeRequest(
+                host: "127.0.0.1",
+                path: "/app/network/pair?token=0123456789abcdef0123456789abcdef",
+                jsonBody: Data("{}".utf8)
+            ))
+            return "paired"
+        } catch {
+            return "\(error)"
+        }
     }
 
     @Test func rejectsChunkedAndRequiresContentLength() throws {

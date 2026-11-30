@@ -2,12 +2,16 @@
 // Copyright (c) 2026 sol pbc
 
 import Foundation
+import Security
 
 protocol LANPairTransport: Sendable {
+    /// `unpinnedInterface` dials a private address on whatever route the system has, a VPN's
+    /// included, instead of only on the local network's own interfaces.
     func prepare(
         host: String,
         port: Int,
-        caFingerprintBytes: [UInt8]
+        caFingerprintBytes: [UInt8],
+        unpinnedInterface: Bool
     ) async throws -> any LANPairAttempt
 }
 
@@ -21,6 +25,18 @@ protocol LANPairAttempt: Sendable {
 enum CertlessPairError: Error, Equatable, Sendable {
     case closedBeforeStatus
     case malformedResponse
+    /// The journal the link's CA pin confirmed refused this certless connection: it has no
+    /// pairing window open.
+    case pairingWindowClosed
+}
+
+/// Whether the journal refused a certless pairing connection after the handshake.
+private actor CertlessRefusal {
+    private(set) var refused = false
+
+    func mark() {
+        refused = true
+    }
 }
 
 struct CertlessPairExchange: LANPairTransport {
@@ -29,16 +45,19 @@ struct CertlessPairExchange: LANPairTransport {
     func prepare(
         host: String,
         port: Int,
-        caFingerprintBytes: [UInt8]
+        caFingerprintBytes: [UInt8],
+        unpinnedInterface: Bool
     ) async throws -> any LANPairAttempt {
         let (tls, pinnedCACertificateDER) = try await InnerTLS.connectLANPairing(
             host: host,
             port: port,
-            caFingerprintBytes: caFingerprintBytes
+            caFingerprintBytes: caFingerprintBytes,
+            unpinnedInterface: unpinnedInterface
         )
         let mux = Multiplexer(sink: { data in
             try await tls.send(data)
         }, role: .dialer)
+        let refusal = CertlessRefusal()
         let pump = Task {
             do {
                 for try await chunk in tls.inbound {
@@ -46,6 +65,9 @@ struct CertlessPairExchange: LANPairTransport {
                 }
                 await mux.tearDown(reason: .transportFailure)
             } catch {
+                if Self.isCertificateRequiredAlert(error) {
+                    await refusal.mark()
+                }
                 await mux.tearDown(reason: .transportFailure)
             }
         }
@@ -57,12 +79,44 @@ struct CertlessPairExchange: LANPairTransport {
                 tls: tls,
                 mux: mux,
                 pump: pump,
+                refusal: refusal,
                 stream: stream
             )
         } catch {
+            let resolved = await Self.resolveFailure(error, pump: pump, refusal: refusal)
             await CertlessPairAttempt.cleanup(tls: tls, mux: mux, pump: pump, reason: .transportFailure)
-            throw error
+            throw resolved
         }
+    }
+
+    /// Whether `error` is the alert a journal sends a certless connection it will not admit.
+    ///
+    /// This connection is ready only after the link's CA pin confirmed the journal and the
+    /// client sent its Finished, so an alert read on it is the journal's own (proto/session.md
+    /// § 7). A journal demands a client certificate on this door exactly when no pairing window
+    /// is open, and refuses a connection without one with certificate required (116), which
+    /// Network.framework reports as `errSSLPeerCertUnknown`. That status also covers certificate
+    /// unknown (46), which a journal sends only about a client certificate, and this connection
+    /// presents none. Any other alert stays an ordinary failure.
+    static func isCertificateRequiredAlert(_ error: any Error) -> Bool {
+        (error as? TLSPeerAlert)?.status == errSSLPeerCertUnknown
+    }
+
+    /// The error to report for a failure on a ready certless connection. The journal's refusal
+    /// reaches the reader while a write may fail first, so a failure waits briefly for it.
+    fileprivate static func resolveFailure(
+        _ error: any Error,
+        pump: Task<Void, Never>,
+        refusal: CertlessRefusal
+    ) async -> any Error {
+        if Task.isCancelled || error is CancellationError || error as? CertlessPairError == .malformedResponse {
+            return error
+        }
+        if isCertificateRequiredAlert(error) {
+            return CertlessPairError.pairingWindowClosed
+        }
+        await waitForCompletion(of: pump, upTo: verdictReadGrace)
+        return await refusal.refused ? CertlessPairError.pairingWindowClosed : error
     }
 
     static func encodeRequest(host: String, path: String, jsonBody: Data) -> Data {
@@ -177,14 +231,23 @@ private actor CertlessPairAttempt: LANPairAttempt {
     private let tls: InnerTLS
     private let mux: Multiplexer
     private let pump: Task<Void, Never>
+    private let refusal: CertlessRefusal
     private let stream: MuxStream
     private var closed = false
 
-    init(pinnedCACertificateDER: Data, tls: InnerTLS, mux: Multiplexer, pump: Task<Void, Never>, stream: MuxStream) {
+    init(
+        pinnedCACertificateDER: Data,
+        tls: InnerTLS,
+        mux: Multiplexer,
+        pump: Task<Void, Never>,
+        refusal: CertlessRefusal,
+        stream: MuxStream
+    ) {
         self.pinnedCACertificateDER = pinnedCACertificateDER
         self.tls = tls
         self.mux = mux
         self.pump = pump
+        self.refusal = refusal
         self.stream = stream
     }
 
@@ -192,8 +255,12 @@ private actor CertlessPairAttempt: LANPairAttempt {
         guard !closed else {
             throw InnerTLSError.closed
         }
-        try await stream.write(requestBytes)
-        return try await CertlessPairExchange.readResponse(from: stream)
+        do {
+            try await stream.write(requestBytes)
+            return try await CertlessPairExchange.readResponse(from: stream)
+        } catch {
+            throw await CertlessPairExchange.resolveFailure(error, pump: pump, refusal: refusal)
+        }
     }
 
     func close() async {

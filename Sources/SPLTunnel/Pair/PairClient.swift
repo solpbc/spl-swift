@@ -181,10 +181,19 @@ public struct PairClient: Sendable {
         )
         var sawCAFingerprintMismatch = false
         var lastError: PairError?
+        // why: a private address is dialled on the local network's own interfaces first, so an
+        // address that also exists behind a VPN reaches the journal on this network. Each is
+        // then dialled once more on whatever route the system has, so a journal reached only
+        // through a VPN pairs too. The link's CA pin decides who answered, on either route.
+        let dials = ordered.map { (candidate: $0, unpinnedInterface: false) }
+            + ordered
+                .filter { TunnelAddressClassifier.isRFC1918IPv4Literal($0.address) }
+                .map { (candidate: $0, unpinnedInterface: true) }
 
-        for (index, candidate) in ordered.enumerated() {
+        for (index, dial) in dials.enumerated() {
+            let candidate = dial.candidate
             let candidatePort = Int(candidate.port)
-            pairLog.notice("dialing pair candidate index=\(index + 1, privacy: .public) count=\(ordered.count, privacy: .public) host=\(candidate.address, privacy: .public) port=\(candidatePort, privacy: .public)")
+            pairLog.notice("dialing pair candidate index=\(index + 1, privacy: .public) count=\(dials.count, privacy: .public) host=\(candidate.address, privacy: .public) port=\(candidatePort, privacy: .public) unpinned=\(dial.unpinnedInterface, privacy: .public)")
             var attempt: (any LANPairAttempt)?
             var requestCommitted = false
             do {
@@ -195,7 +204,8 @@ public struct PairClient: Sendable {
                     try await lanTransport.prepare(
                         host: candidate.address,
                         port: candidatePort,
-                        caFingerprintBytes: pairURL.caFingerprintBytes
+                        caFingerprintBytes: pairURL.caFingerprintBytes,
+                        unpinnedInterface: dial.unpinnedInterface
                     )
                 }
                 attempt = prepared
@@ -254,6 +264,11 @@ public struct PairClient: Sendable {
                     sawCAFingerprintMismatch = true
                     lastError = pairError
                     pairLog.notice("pair candidate ca_mismatch host=\(candidate.address, privacy: .public) port=\(candidatePort, privacy: .public)")
+                case .pairingWindowClosed:
+                    // why: the journal itself answered that no pairing window is open, so no
+                    // other address of the same journal can say otherwise.
+                    pairLog.notice("pair candidate window_closed host=\(candidate.address, privacy: .public) port=\(candidatePort, privacy: .public)")
+                    throw pairError
                 default:
                     lastError = pairError
                 }
@@ -262,7 +277,7 @@ public struct PairClient: Sendable {
 
         pairLog.notice("pair candidates exhausted count=\(ordered.count, privacy: .public)")
         if ordered.count == 1, let lastError {
-            throw lastError
+            throw sawCAFingerprintMismatch ? .lanCAFingerprintMismatch : lastError
         }
         throw PairError.lanCandidatesExhausted(sawCAFingerprintMismatch: sawCAFingerprintMismatch)
     }
@@ -393,6 +408,8 @@ public struct PairClient: Sendable {
                 return .lanClosedBeforeResponse
             case .malformedResponse:
                 return .lanResponseInvalid(status: nil)
+            case .pairingWindowClosed:
+                return .pairingWindowClosed
             }
         }
         return .lanRequestFailed(underlying: error)

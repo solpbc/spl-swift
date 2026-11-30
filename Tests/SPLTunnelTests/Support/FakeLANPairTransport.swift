@@ -27,6 +27,7 @@ struct FakeLANPrepare: Sendable, Equatable {
     let host: String
     let port: Int
     let caFingerprintBytes: [UInt8]
+    var unpinnedInterface = false
 }
 
 struct FakeLANRequest: Sendable, Equatable {
@@ -75,12 +76,14 @@ actor FakeLANPairTransport: LANPairTransport {
     func prepare(
         host: String,
         port: Int,
-        caFingerprintBytes: [UInt8]
+        caFingerprintBytes: [UInt8],
+        unpinnedInterface: Bool
     ) async throws -> any LANPairAttempt {
         let prepare = FakeLANPrepare(
             host: host,
             port: port,
-            caFingerprintBytes: caFingerprintBytes
+            caFingerprintBytes: caFingerprintBytes,
+            unpinnedInterface: unpinnedInterface
         )
         await recorder.recordPrepare(prepare)
         guard !prepareOutcomes.isEmpty else {

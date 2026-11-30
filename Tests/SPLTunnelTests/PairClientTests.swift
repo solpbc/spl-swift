@@ -22,6 +22,9 @@ struct PairClientDirectTests {
             .error(FakeLANPairError.unreachable),
             .error(InnerTLSError.caFingerprintMismatch),
             .error(FakeLANPairError.unreachable),
+            .error(FakeLANPairError.unreachable),
+            .error(FakeLANPairError.unreachable),
+            .error(FakeLANPairError.unreachable),
         ])
         let client = PairClient(
             session: Self.relayFailureSession(status: 503),
@@ -39,7 +42,11 @@ struct PairClientDirectTests {
         }
 
         let prepares = await transport.prepares
-        #expect(prepares.map(\.host) == ["192.168.0.30", "192.168.0.20", "192.168.0.10"])
+        // Every private address is dialled on the local interfaces first, then all of them again
+        // on the system's own route.
+        let order = ["192.168.0.30", "192.168.0.20", "192.168.0.10"]
+        #expect(prepares.map(\.host) == order + order)
+        #expect(prepares.map(\.unpinnedInterface) == [false, false, false, true, true, true])
         #expect(await transport.requests.isEmpty)
     }
 
@@ -215,6 +222,7 @@ struct PairClientDirectTests {
         ])
         let transport = FakeLANPairTransport(prepareOutcomes: [
             .error(FakeLANPairError.unreachable),
+            .error(FakeLANPairError.unreachable),
         ])
         let client = PairClient(
             session: Self.relayFailureSession(status: 503),
@@ -243,7 +251,7 @@ struct PairClientDirectTests {
             Issue.record("Expected PairError, got \(error)")
         }
 
-        #expect(await transport.prepares.map(\.host) == ["192.168.0.10"])
+        #expect(await transport.prepares.map(\.host) == ["192.168.0.10", "192.168.0.10"])
         #expect(await transport.requests.isEmpty)
     }
 
@@ -285,6 +293,7 @@ struct PairClientDirectTests {
         ])
         let transport = FakeLANPairTransport(prepareOutcomes: [
             .hang,
+            .hang,
         ])
         let client = PairClient(
             session: Self.relayFailureSession(status: 503),
@@ -312,7 +321,7 @@ struct PairClientDirectTests {
         let elapsed = start.duration(to: .now)
 
         #expect(elapsed < .seconds(5), "a bounded candidate must not wait out the fake's 60s hang")
-        #expect(await transport.prepares.map(\.host) == ["192.168.0.10"])
+        #expect(await transport.prepares.map(\.host) == ["192.168.0.10", "192.168.0.10"])
         #expect(await transport.requests.isEmpty)
     }
 
@@ -455,8 +464,11 @@ struct PairClientDirectTests {
         let pairURL = try Self.directPairURL(candidates: [
             PairCandidate(address: "192.168.0.10", port: 7657),
         ])
+        // A different journal answering on the local network outranks the same address not
+        // answering on the system's own route.
         let transport = FakeLANPairTransport(prepareOutcomes: [
             .error(InnerTLSError.caFingerprintMismatch),
+            .error(FakeLANPairError.unreachable),
         ])
         let client = PairClient(
             session: Self.relayFailureSession(status: 503),
@@ -471,6 +483,126 @@ struct PairClientDirectTests {
                 relayEndpoint: Self.relayEndpoint
             )
         }
+    }
+
+    // A journal reached only through a VPN: the dial bound to the local network's interfaces has
+    // no path, and the same address pairs on the system's own route. Falsified by a pairing
+    // dial that never leaves the local interfaces.
+    @Test func aPrivateAddressWithNoLocalPathPairsOnTheSystemRoute() async throws {
+        defer { HTTPStubProtocol.state.reset(host: pairClientRelayHost) }
+        let fixture = try TestCA.make()
+        let pairURL = try Self.directPairURL(candidates: [
+            PairCandidate(address: "192.168.0.10", port: 7657),
+        ])
+        let transport = FakeLANPairTransport(prepareOutcomes: [
+            .error(SessionError.unreachable),
+            .attempt(.response(status: 200, body: try Self.pairResponseData(bundle: fixture))),
+        ])
+        let client = PairClient(
+            session: Self.relayFailureSession(status: 503),
+            lanTransport: transport,
+            clientInfo: pairClientInfo
+        )
+
+        _ = try await client.pair(
+            pairURL: pairURL,
+            deviceLabel: "test phone",
+            relayEndpoint: Self.relayEndpoint
+        )
+
+        let prepares = await transport.prepares
+        #expect(prepares.map(\.host) == ["192.168.0.10", "192.168.0.10"])
+        #expect(prepares.map(\.unpinnedInterface) == [false, true])
+        #expect(await transport.requestCount == 1)
+    }
+
+    // Only a private address can differ by route, so any other address is dialled once.
+    @Test func anAddressThatIsNotPrivateIsDialledOnce() async throws {
+        defer { HTTPStubProtocol.state.reset(host: pairClientRelayHost) }
+        let pairURL = try Self.directPairURL(candidates: [
+            PairCandidate(address: "203.0.113.10", port: 7657),
+        ])
+        let transport = FakeLANPairTransport(prepareOutcomes: [
+            .error(FakeLANPairError.unreachable),
+        ])
+        let client = PairClient(
+            session: Self.relayFailureSession(status: 503),
+            lanTransport: transport,
+            clientInfo: pairClientInfo
+        )
+
+        do {
+            _ = try await client.pair(
+                pairURL: pairURL,
+                deviceLabel: "test phone",
+                relayEndpoint: Self.relayEndpoint
+            )
+            Issue.record("Expected lanRequestFailed")
+        } catch let error as PairError {
+            #expect(error == .lanRequestFailed(underlying: nil))
+        }
+
+        #expect(await transport.prepares == [
+            FakeLANPrepare(host: "203.0.113.10", port: 7657, caFingerprintBytes: pairURL.caFingerprintBytes),
+        ])
+    }
+
+    // The journal's own answer that no pairing window is open ends the link: no other address
+    // of the same journal is dialled, and the owner is not told the journal is unreachable.
+    @Test func aJournalWithNoPairingWindowEndsTheLinkBeforeAnyRequest() async throws {
+        defer { HTTPStubProtocol.state.reset(host: pairClientRelayHost) }
+        let pairURL = try Self.directPairURL(candidates: [
+            PairCandidate(address: "192.168.0.10", port: 7657),
+            PairCandidate(address: "192.168.0.20", port: 7657),
+        ])
+        let transport = FakeLANPairTransport(prepareOutcomes: [
+            .error(CertlessPairError.pairingWindowClosed),
+        ])
+        let client = PairClient(
+            session: Self.relayFailureSession(status: 503),
+            lanTransport: transport,
+            clientInfo: pairClientInfo
+        )
+
+        await expectPairError(.pairingWindowClosed) {
+            _ = try await client.pair(
+                pairURL: pairURL,
+                deviceLabel: "test phone",
+                relayEndpoint: Self.relayEndpoint
+            )
+        }
+
+        #expect(await transport.prepares.map(\.host) == ["192.168.0.10"])
+        #expect(await transport.requests.isEmpty)
+    }
+
+    // The refusal usually lands after the request was written. It still reads as a closed
+    // window, not as a connection that dropped.
+    @Test func aJournalWithNoPairingWindowReadsAsClosedAfterTheRequestToo() async throws {
+        defer { HTTPStubProtocol.state.reset(host: pairClientRelayHost) }
+        let pairURL = try Self.directPairURL(candidates: [
+            PairCandidate(address: "192.168.0.10", port: 7657),
+            PairCandidate(address: "192.168.0.20", port: 7657),
+        ])
+        let transport = FakeLANPairTransport(outcomes: [
+            .error(CertlessPairError.pairingWindowClosed),
+        ])
+        let client = PairClient(
+            session: Self.relayFailureSession(status: 503),
+            lanTransport: transport,
+            clientInfo: pairClientInfo
+        )
+
+        await expectPairError(.pairingWindowClosed) {
+            _ = try await client.pair(
+                pairURL: pairURL,
+                deviceLabel: "test phone",
+                relayEndpoint: Self.relayEndpoint
+            )
+        }
+
+        #expect(await transport.prepares.map(\.host) == ["192.168.0.10"])
+        #expect(await transport.requestCount == 1)
     }
 
     @Test func nonceExpiredShortCircuitsCandidateLoop() async throws {
