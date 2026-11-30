@@ -19,6 +19,7 @@ struct InnerTLSErrorPublicAPITests {
             .sendFailed("test"),
             .receiveFailed("test"),
             .closed,
+            .localNetworkDenied,
         ]
 
         #expect(errors.map(publicCaseName) == [
@@ -33,6 +34,7 @@ struct InnerTLSErrorPublicAPITests {
             "sendFailed",
             "receiveFailed",
             "closed",
+            "localNetworkDenied",
         ])
     }
 
@@ -60,6 +62,8 @@ struct InnerTLSErrorPublicAPITests {
             "receiveFailed"
         case .closed:
             "closed"
+        case .localNetworkDenied:
+            "localNetworkDenied"
         }
     }
 }

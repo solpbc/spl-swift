@@ -11,21 +11,36 @@ private enum PairDialTimeoutError: Error, Sendable {
     case exceeded
 }
 
-private func withPairDialTimeout<T: Sendable>(
-    _ timeout: Duration,
-    operation: @escaping @Sendable () async throws -> T
-) async throws -> T {
-    try await withThrowingTaskGroup(of: T.self) { group in
+/// Runs one dial's `prepare` under `timeout`. A connection that comes up after the dial gave
+/// up on it, by timing out or by being cancelled, is closed here rather than left open on the
+/// journal.
+private func preparePairDial(
+    timeout: Duration,
+    prepare: @escaping @Sendable () async throws -> any LANPairAttempt
+) async throws -> any LANPairAttempt {
+    try await withThrowingTaskGroup(of: (any LANPairAttempt)?.self) { group in
         group.addTask {
-            try await operation()
+            try await prepare()
         }
         group.addTask {
             try await Task.sleep(for: timeout)
-            throw PairDialTimeoutError.exceeded
+            return nil
         }
-        let value = try await group.next()!
-        group.cancelAll()
-        return value
+        do {
+            guard case .some(.some(let attempt)) = try await group.next() else {
+                throw PairDialTimeoutError.exceeded
+            }
+            group.cancelAll()
+            return attempt
+        } catch {
+            group.cancelAll()
+            while !group.isEmpty {
+                if case .some(.some(let late)) = try? await group.next() {
+                    await late.close()
+                }
+            }
+            throw error
+        }
     }
 }
 
@@ -35,6 +50,7 @@ public struct PairClient: Sendable {
     private let clientInfo: SPLClientInfo
     private let materialGenerator: @Sendable (String) throws -> PairingMaterial
     private let directDialTimeout: Duration
+    private let directDialStagger: Duration
 
     public init(clientInfo: SPLClientInfo) {
         self.init(session: .shared, lanTransport: CertlessPairExchange(), clientInfo: clientInfo)
@@ -49,13 +65,20 @@ public struct PairClient: Sendable {
         // open) on a silent-drop peer. Matches RacePolicy.directConnectTimeout's
         // default — the only in-library precedent for a LAN direct-dial wait, and
         // already generous next to the <1s observed happy-path prepare+send.
-        directDialTimeout: Duration = .seconds(5)
+        directDialTimeout: Duration = .seconds(5),
+        // why: how long one dial runs alone before the next one starts beside it. A journal
+        // that answers sooner is the only connection this pairing opens (a LAN pairing took
+        // 40-72 ms and a VPN handshake about 0.1 s, measured 2026-11-29), and a link whose
+        // addresses are all silent fails in about one dial timeout plus this for each further
+        // dial, rather than one full timeout per dial.
+        directDialStagger: Duration = .milliseconds(500)
     ) {
         self.session = session
         self.lanTransport = lanTransport
         self.clientInfo = clientInfo
         self.materialGenerator = materialGenerator
         self.directDialTimeout = directDialTimeout
+        self.directDialStagger = directDialStagger
     }
 
     public func pair(
@@ -179,107 +202,227 @@ public struct PairClient: Sendable {
             deviceLabel: deviceLabel,
             platform: clientInfo.platform
         )
-        var sawCAFingerprintMismatch = false
-        var lastError: PairError?
         // why: a private address is dialled on the local network's own interfaces first, so an
         // address that also exists behind a VPN reaches the journal on this network. Each is
         // then dialled once more on whatever route the system has, so a journal reached only
         // through a VPN pairs too. The link's CA pin decides who answered, on either route.
-        let dials = ordered.map { (candidate: $0, unpinnedInterface: false) }
+        let dials = ordered.map { PairDial(candidate: $0, unpinnedInterface: false) }
             + ordered
                 .filter { TunnelAddressClassifier.isRFC1918IPv4Literal($0.address) }
-                .map { (candidate: $0, unpinnedInterface: true) }
+                .map { PairDial(candidate: $0, unpinnedInterface: true) }
 
-        for (index, dial) in dials.enumerated() {
-            let candidate = dial.candidate
-            let candidatePort = Int(candidate.port)
-            pairLog.notice("dialing pair candidate index=\(index + 1, privacy: .public) count=\(dials.count, privacy: .public) host=\(candidate.address, privacy: .public) port=\(candidatePort, privacy: .public) unpinned=\(dial.unpinnedInterface, privacy: .public)")
-            var attempt: (any LANPairAttempt)?
-            var requestCommitted = false
-            do {
-                // Bounded region ends here, before the request write below —
-                // proto/pairing.md's multi-candidate section commits the ceremony
-                // at that write, and a candidate may only be abandoned before it.
-                let prepared = try await withPairDialTimeout(directDialTimeout) {
-                    try await lanTransport.prepare(
-                        host: candidate.address,
-                        port: candidatePort,
-                        caFingerprintBytes: pairURL.caFingerprintBytes,
-                        unpinnedInterface: dial.unpinnedInterface
-                    )
+        let dial: PairDial
+        let prepared: any LANPairAttempt
+        switch try await raceDirectDials(dials, caFingerprintBytes: pairURL.caFingerprintBytes) {
+        case .connected(let connectedDial, let attempt):
+            dial = connectedDial
+            prepared = attempt
+        case .exhausted(let failures):
+            pairLog.notice("pair candidates exhausted count=\(ordered.count, privacy: .public)")
+            throw Self.exhaustedError(failures, candidateCount: ordered.count)
+        }
+
+        let candidate = dial.candidate
+        let candidatePort = Int(candidate.port)
+        var attempt: (any LANPairAttempt)? = prepared
+        do {
+            // proto/pairing.md's multi-candidate section commits the ceremony at this write:
+            // whatever happens from here on is terminal and never moves to another address.
+            let requestBytes = CertlessPairExchange.encodeRequest(
+                host: candidate.address,
+                path: "/app/network/pair?token=\(CertChain.hex(pairURL.nonceBytes))",
+                jsonBody: jsonBody
+            )
+            let response = try await prepared.send(requestBytes: requestBytes)
+            let lanResponse = try Self.decodePairResponse(status: response.status, body: response.body)
+            try Self.verifyDirectPairResponse(lanResponse, pinnedCACertificateDER: prepared.pinnedCACertificateDER)
+            await attempt?.close()
+            attempt = nil
+            pairLog.notice("paired direct host=\(candidate.address, privacy: .public) port=\(candidatePort, privacy: .public)")
+            let relayEnrollment: RelayEnrollment
+            switch lanResponse.relayAccessState {
+            case .omitted:
+                relayEnrollment = .unavailable
+            case .invalid:
+                pairLog.notice("relay access invalid on direct pair")
+                relayEnrollment = .unavailable
+            case .present(let envelope):
+                if let enrollmentEndpoint,
+                   let capability = try? InstanceCapability.validateBootstrap(
+                       envelope,
+                       expectedInstanceID: lanResponse.instanceID,
+                       expectedOrigin: enrollmentEndpoint,
+                       now: now.addingTimeInterval(Date().timeIntervalSince(acceptanceStart))
+                   ) {
+                    relayEnrollment = .enrolled(deviceToken: capability.deviceToken, expiresAt: capability.expiresAt)
+                } else {
+                    pairLog.notice("relay access validation failed on direct pair")
+                    relayEnrollment = .unavailable
                 }
-                attempt = prepared
-                let requestBytes = CertlessPairExchange.encodeRequest(
-                    host: candidate.address,
-                    path: "/app/network/pair?token=\(CertChain.hex(pairURL.nonceBytes))",
-                    jsonBody: jsonBody
-                )
-                requestCommitted = true
-                let response = try await prepared.send(requestBytes: requestBytes)
-                let lanResponse = try Self.decodePairResponse(status: response.status, body: response.body)
-                try Self.verifyDirectPairResponse(lanResponse, pinnedCACertificateDER: prepared.pinnedCACertificateDER)
-                await attempt?.close()
-                attempt = nil
-                pairLog.notice("paired direct host=\(candidate.address, privacy: .public) port=\(candidatePort, privacy: .public)")
-                let relayEnrollment: RelayEnrollment
-                switch lanResponse.relayAccessState {
-                case .omitted:
-                    relayEnrollment = .unavailable
-                case .invalid:
-                    pairLog.notice("relay access invalid on direct pair")
-                    relayEnrollment = .unavailable
-                case .present(let envelope):
-                    if let enrollmentEndpoint,
-                       let capability = try? InstanceCapability.validateBootstrap(
-                           envelope,
-                           expectedInstanceID: lanResponse.instanceID,
-                           expectedOrigin: enrollmentEndpoint,
-                           now: now.addingTimeInterval(Date().timeIntervalSince(acceptanceStart))
-                       ) {
-                        relayEnrollment = .enrolled(deviceToken: capability.deviceToken, expiresAt: capability.expiresAt)
-                    } else {
-                        pairLog.notice("relay access validation failed on direct pair")
-                        relayEnrollment = .unavailable
+            }
+            return try Self.makeStoredPairing(
+                lanResponse: lanResponse,
+                generated: generated,
+                relayEndpoint: relayEndpoint,
+                relayEnrollment: relayEnrollment,
+                dialedEndpoint: LocalEndpoint(host: candidate.address, port: candidatePort, scope: "")
+            )
+        } catch {
+            await attempt?.close()
+            if error is CancellationError {
+                throw error
+            }
+            throw Self.mapDirectPairError(error)
+        }
+    }
+
+    /// Opens a certless connection to one of `dials`, without sending anything on it.
+    ///
+    /// proto/pairing.md lets a client race or stagger connection establishment across the
+    /// candidate set, provided it begins at most one pair request. Dials start in order: the
+    /// next one starts `directDialStagger` after the newest, or at once when a dial fails.
+    /// Each keeps its own `directDialTimeout`. The first connection to come up is returned;
+    /// every other dial is cancelled, and one that came up anyway is closed before any
+    /// request byte is written on it.
+    private func raceDirectDials(
+        _ dials: [PairDial],
+        caFingerprintBytes: [UInt8]
+    ) async throws -> DirectDialRace {
+        let lanTransport = self.lanTransport
+        let timeout = directDialTimeout
+        let stagger = directDialStagger
+        var failures: [(index: Int, error: PairError)] = []
+        var settled: DirectDialSettlement?
+
+        await withTaskGroup(of: DirectDialEvent.self) { group in
+            var nextIndex = 0
+            var inFlight = 0
+            var staggerGeneration = 0
+
+            func startNextDial() {
+                let index = nextIndex
+                let dial = dials[index]
+                nextIndex += 1
+                inFlight += 1
+                pairLog.notice("dialing pair candidate index=\(index + 1, privacy: .public) count=\(dials.count, privacy: .public) host=\(dial.candidate.address, privacy: .public) port=\(Int(dial.candidate.port), privacy: .public) unpinned=\(dial.unpinnedInterface, privacy: .public)")
+                group.addTask {
+                    do {
+                        let attempt = try await preparePairDial(timeout: timeout) {
+                            try await lanTransport.prepare(
+                                host: dial.candidate.address,
+                                port: Int(dial.candidate.port),
+                                caFingerprintBytes: caFingerprintBytes,
+                                unpinnedInterface: dial.unpinnedInterface
+                            )
+                        }
+                        return .connected(index: index, attempt: attempt)
+                    } catch {
+                        return .failed(index: index, error: error)
                     }
                 }
-                return try Self.makeStoredPairing(
-                    lanResponse: lanResponse,
-                    generated: generated,
-                    relayEndpoint: relayEndpoint,
-                    relayEnrollment: relayEnrollment,
-                    dialedEndpoint: LocalEndpoint(host: candidate.address, port: candidatePort, scope: "")
-                )
-            } catch {
-                await attempt?.close()
-                if error is CancellationError {
-                    throw error
+                staggerGeneration += 1
+                if nextIndex < dials.count {
+                    let generation = staggerGeneration
+                    group.addTask {
+                        try? await Task.sleep(for: stagger)
+                        return .staggerElapsed(generation: generation)
+                    }
                 }
-                let pairError = Self.mapDirectPairError(error)
-                if requestCommitted {
-                    throw pairError
+            }
+
+            func settle(_ settlement: DirectDialSettlement) {
+                settled = settlement
+                group.cancelAll()
+            }
+
+            startNextDial()
+            while let event = await group.next() {
+                guard settled == nil else {
+                    // Everything still running was cancelled; close any connection that came up.
+                    if case .connected(_, let attempt) = event {
+                        await attempt.close()
+                    }
+                    continue
                 }
-                try Task.checkCancellation()
-                switch pairError {
-                case .lanCAFingerprintMismatch:
-                    sawCAFingerprintMismatch = true
-                    lastError = pairError
-                    pairLog.notice("pair candidate ca_mismatch host=\(candidate.address, privacy: .public) port=\(candidatePort, privacy: .public)")
-                case .pairingWindowClosed:
-                    // why: the journal itself answered that no pairing window is open, so no
-                    // other address of the same journal can say otherwise.
-                    pairLog.notice("pair candidate window_closed host=\(candidate.address, privacy: .public) port=\(candidatePort, privacy: .public)")
-                    throw pairError
-                default:
-                    lastError = pairError
+                switch event {
+                case .connected(let index, let attempt):
+                    if Task.isCancelled {
+                        // The caller gave up: the request must not go out on this connection.
+                        await attempt.close()
+                        settle(.cancelled)
+                        continue
+                    }
+                    settle(.connected(dials[index], attempt))
+                case .failed(let index, let error):
+                    inFlight -= 1
+                    if error is CancellationError || Task.isCancelled {
+                        settle(.cancelled)
+                        continue
+                    }
+                    let pairError = Self.mapDirectPairError(error)
+                    let host = dials[index].candidate.address
+                    let port = Int(dials[index].candidate.port)
+                    switch pairError {
+                    case .pairingWindowClosed:
+                        // why: the journal itself answered that no pairing window is open, so no
+                        // other address of the same journal can say otherwise.
+                        pairLog.notice("pair candidate window_closed host=\(host, privacy: .public) port=\(port, privacy: .public)")
+                        settle(.refused(pairError))
+                        continue
+                    case .lanCAFingerprintMismatch:
+                        pairLog.notice("pair candidate ca_mismatch host=\(host, privacy: .public) port=\(port, privacy: .public)")
+                    case .localNetworkDenied:
+                        pairLog.notice("pair candidate local_network_denied host=\(host, privacy: .public) port=\(port, privacy: .public)")
+                    default:
+                        break
+                    }
+                    failures.append((index, pairError))
+                    if nextIndex < dials.count {
+                        startNextDial()
+                    } else if inFlight == 0 {
+                        settle(.exhausted)
+                    }
+                case .staggerElapsed(let generation):
+                    // A cancelled timer returns early; it must not start the remaining dials.
+                    if Task.isCancelled {
+                        settle(.cancelled)
+                        continue
+                    }
+                    if generation == staggerGeneration, nextIndex < dials.count {
+                        startNextDial()
+                    }
                 }
             }
         }
 
-        pairLog.notice("pair candidates exhausted count=\(ordered.count, privacy: .public)")
-        if ordered.count == 1, let lastError {
-            throw sawCAFingerprintMismatch ? .lanCAFingerprintMismatch : lastError
+        switch settled {
+        case .connected(let dial, let attempt):
+            return .connected(dial, attempt)
+        case .refused(let error):
+            throw error
+        case .cancelled:
+            throw CancellationError()
+        case .exhausted, nil:
+            try Task.checkCancellation()
+            // In dial order, not the order the dials happened to finish in.
+            return .exhausted(failures.sorted { $0.index < $1.index }.map(\.error))
         }
-        throw PairError.lanCandidatesExhausted(sawCAFingerprintMismatch: sawCAFingerprintMismatch)
+    }
+
+    /// The error for a link none of whose dials reached its journal. A journal that answered
+    /// with another CA outranks everything, because the link itself is the problem. Then the
+    /// system's own refusal to reach the local network, which the owner can fix. Otherwise a
+    /// one-address link keeps its dial's own failure, and a longer one says every address
+    /// failed. `failures` is in dial order.
+    private static func exhaustedError(_ failures: [PairError], candidateCount: Int) -> PairError {
+        let sawCAFingerprintMismatch = failures.contains(.lanCAFingerprintMismatch)
+        if !sawCAFingerprintMismatch, failures.contains(.localNetworkDenied) {
+            return .localNetworkDenied
+        }
+        if candidateCount == 1, let lastError = failures.last {
+            return sawCAFingerprintMismatch ? .lanCAFingerprintMismatch : lastError
+        }
+        return .lanCandidatesExhausted(sawCAFingerprintMismatch: sawCAFingerprintMismatch)
     }
 
     private func pairViaRelay(
@@ -398,6 +541,8 @@ public struct PairClient: Sendable {
             switch tlsError {
             case .caFingerprintMismatch, .peerNotPinned:
                 return .lanCAFingerprintMismatch
+            case .localNetworkDenied:
+                return .localNetworkDenied
             default:
                 return .lanRequestFailed(underlying: tlsError)
             }
@@ -821,6 +966,30 @@ public struct PairClient: Sendable {
     }
 }
 
+/// One dial of a direct pairing: a candidate address, on the local interfaces or the system route.
+struct PairDial: Sendable {
+    let candidate: PairCandidate
+    let unpinnedInterface: Bool
+}
+
+private enum DirectDialEvent: Sendable {
+    case connected(index: Int, attempt: any LANPairAttempt)
+    case failed(index: Int, error: any Error)
+    case staggerElapsed(generation: Int)
+}
+
+private enum DirectDialSettlement {
+    case connected(PairDial, any LANPairAttempt)
+    case refused(PairError)
+    case cancelled
+    case exhausted
+}
+
+private enum DirectDialRace {
+    case connected(PairDial, any LANPairAttempt)
+    case exhausted([PairError])
+}
+
 struct PairingMaterial: Sendable {
     let csrPEM: String
     let privateKeyPEM: String
@@ -920,6 +1089,9 @@ public enum PairError: Error, Equatable, Sendable {
     case attestationRejected(status: Int)
     case directAddressNotLocal
     case directInstanceMismatch
+    /// The system would not let this app reach the local network, so a journal on it could
+    /// not be dialled: the owner has turned Local Network access off for the app.
+    case localNetworkDenied
 
     var statusCode: Int? {
         switch self {
@@ -945,7 +1117,8 @@ public enum PairError: Error, Equatable, Sendable {
              (.relayInstanceMismatch, .relayInstanceMismatch),
              (.relayAccessInvalid, .relayAccessInvalid),
              (.directAddressNotLocal, .directAddressNotLocal),
-             (.directInstanceMismatch, .directInstanceMismatch):
+             (.directInstanceMismatch, .directInstanceMismatch),
+             (.localNetworkDenied, .localNetworkDenied):
             return true
         case (.lanCandidatesExhausted(let lhsSawCA), .lanCandidatesExhausted(let rhsSawCA)):
             return lhsSawCA == rhsSawCA

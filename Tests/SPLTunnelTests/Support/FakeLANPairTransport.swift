@@ -21,6 +21,9 @@ enum FakeLANPrepareOutcome: Sendable {
     /// Never resolves on its own — simulates a silent-drop candidate. Only
     /// returns if the caller's own timeout cancels the sleep.
     case hang
+    /// Comes up after `delay` even if cancelled meanwhile, as a connection that completes
+    /// just as its dialler gives up on it would.
+    case delayed(Duration, FakeLANOutcome)
 }
 
 struct FakeLANPrepare: Sendable, Equatable {
@@ -98,6 +101,9 @@ actor FakeLANPairTransport: LANPairTransport {
         case .hang:
             try await Task.sleep(for: .seconds(60))
             throw FakeLANPairError.missingOutcome
+        case .delayed(let delay, let sendOutcome):
+            await Task.detached { try? await Task.sleep(for: delay) }.value
+            return FakeLANPairAttempt(prepare: prepare, outcome: sendOutcome, recorder: recorder)
         }
     }
 }

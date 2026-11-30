@@ -286,6 +286,264 @@ struct PairClientDirectTests {
         #expect(await transport.requestCount == 1)
     }
 
+    @Test func silentAddressesFailInAboutOneDialTimeoutNotOnePerDial() async throws {
+        defer { HTTPStubProtocol.state.reset(host: pairClientRelayHost) }
+        let pairURL = try Self.directPairURL(candidates: [
+            PairCandidate(address: "10.203.77.241", port: 7657),
+            PairCandidate(address: "10.203.77.242", port: 7657),
+            PairCandidate(address: "10.203.77.243", port: 7657),
+        ])
+        let transport = FakeLANPairTransport(prepareOutcomes: Array(repeating: .hang, count: 6))
+        let client = PairClient(
+            session: Self.relayFailureSession(status: 503),
+            lanTransport: transport,
+            clientInfo: pairClientInfo,
+            directDialTimeout: .milliseconds(400),
+            directDialStagger: .milliseconds(20)
+        )
+
+        let start = ContinuousClock.now
+        await expectPairError(.lanCandidatesExhausted(sawCAFingerprintMismatch: false)) {
+            _ = try await client.pair(
+                pairURL: pairURL,
+                deviceLabel: "test phone",
+                relayEndpoint: Self.relayEndpoint
+            )
+        }
+        let elapsed = start.duration(to: .now)
+
+        // One dial after another would take six timeouts (2.4 s); staggered, the last dial
+        // starts 0.1 s in and times out 0.4 s later.
+        #expect(elapsed < .milliseconds(1_200), "silent addresses waited \(elapsed)")
+        let prepares = await transport.prepares
+        let order = ["10.203.77.241", "10.203.77.242", "10.203.77.243"]
+        #expect(prepares.map(\.host) == order + order)
+        #expect(prepares.map(\.unpinnedInterface) == [false, false, false, true, true, true])
+        #expect(await transport.requests.isEmpty)
+    }
+
+    @Test func aLaterAddressThatAnswersWinsWhileAnEarlierOneIsSilent() async throws {
+        defer { HTTPStubProtocol.state.reset(host: pairClientRelayHost) }
+        let fixture = try TestCA.make()
+        let pairURL = try Self.directPairURL(candidates: [
+            PairCandidate(address: "192.168.0.10", port: 7657),
+            PairCandidate(address: "192.168.0.20", port: 7657),
+        ])
+        let transport = FakeLANPairTransport(prepareOutcomes: [
+            .hang,
+            .attempt(.response(status: 200, body: try Self.pairResponseData(bundle: fixture))),
+        ])
+        let client = PairClient(
+            session: Self.relayFailureSession(status: 503),
+            lanTransport: transport,
+            clientInfo: pairClientInfo,
+            directDialStagger: .milliseconds(20)
+        )
+
+        let start = ContinuousClock.now
+        let pairing = try await client.pair(
+            pairURL: pairURL,
+            deviceLabel: "test phone",
+            relayEndpoint: Self.relayEndpoint
+        )
+        let elapsed = start.duration(to: .now)
+
+        #expect(elapsed < .seconds(2), "the answering address waited behind a silent one for \(elapsed)")
+        #expect(pairing.localEndpoints.first?.host == "192.168.0.20")
+        #expect(await transport.requests.map(\.host) == ["192.168.0.20"])
+    }
+
+    @Test func aSecondConnectionThatComesUpIsClosedWithoutARequest() async throws {
+        defer { HTTPStubProtocol.state.reset(host: pairClientRelayHost) }
+        let fixture = try TestCA.make()
+        let body = try Self.pairResponseData(bundle: fixture)
+        let pairURL = try Self.directPairURL(candidates: [
+            PairCandidate(address: "192.168.0.10", port: 7657),
+            PairCandidate(address: "192.168.0.20", port: 7657),
+        ])
+        let transport = FakeLANPairTransport(prepareOutcomes: [
+            .delayed(.milliseconds(300), .response(status: 200, body: body)),
+            .attempt(.response(status: 200, body: body)),
+        ])
+        let client = PairClient(
+            session: Self.relayFailureSession(status: 503),
+            lanTransport: transport,
+            clientInfo: pairClientInfo,
+            directDialStagger: .milliseconds(20)
+        )
+
+        _ = try await client.pair(
+            pairURL: pairURL,
+            deviceLabel: "test phone",
+            relayEndpoint: Self.relayEndpoint
+        )
+
+        // At most one pair request across the link (proto/pairing.md, multi-candidate form),
+        // and the connection that came up second is closed, not left open on the journal.
+        #expect(await transport.requests.map(\.host) == ["192.168.0.20"])
+        #expect(await transport.prepares.count == 2)
+        #expect(await transport.closeCount == 2)
+    }
+
+    @Test func aJournalThatAnswersWithinTheStaggerIsTheOnlyConnection() async throws {
+        defer { HTTPStubProtocol.state.reset(host: pairClientRelayHost) }
+        let fixture = try TestCA.make()
+        let pairURL = try Self.directPairURL(candidates: [
+            PairCandidate(address: "192.168.0.10", port: 7657),
+            PairCandidate(address: "192.168.0.20", port: 7657),
+        ])
+        let transport = FakeLANPairTransport(prepareOutcomes: [
+            .delayed(.milliseconds(50), .response(status: 200, body: try Self.pairResponseData(bundle: fixture))),
+        ])
+        let client = PairClient(
+            session: Self.relayFailureSession(status: 503),
+            lanTransport: transport,
+            clientInfo: pairClientInfo
+        )
+
+        _ = try await client.pair(
+            pairURL: pairURL,
+            deviceLabel: "test phone",
+            relayEndpoint: Self.relayEndpoint
+        )
+
+        #expect(await transport.prepares.map(\.host) == ["192.168.0.10"])
+        #expect(await transport.requestCount == 1)
+        #expect(await transport.closeCount == 1)
+    }
+
+    @Test func aOneAddressLinkReportsItsLastDialsErrorWhicheverFinishesLast() async throws {
+        defer { HTTPStubProtocol.state.reset(host: pairClientRelayHost) }
+        let pairURL = try Self.directPairURL(candidates: [
+            PairCandidate(address: "192.168.0.10", port: 7657),
+        ])
+        // The local-interface dial is silent and finishes last; the system-route dial fails first.
+        let transport = FakeLANPairTransport(prepareOutcomes: [
+            .hang,
+            .error(CertlessPairError.closedBeforeStatus),
+        ])
+        let client = PairClient(
+            session: Self.relayFailureSession(status: 503),
+            lanTransport: transport,
+            clientInfo: pairClientInfo,
+            directDialTimeout: .milliseconds(300),
+            directDialStagger: .milliseconds(20)
+        )
+
+        await expectPairError(.lanClosedBeforeResponse) {
+            _ = try await client.pair(
+                pairURL: pairURL,
+                deviceLabel: "test phone",
+                relayEndpoint: Self.relayEndpoint
+            )
+        }
+    }
+
+    @Test func cancellingPairingStopsTheRaceWithoutDiallingTheRest() async throws {
+        defer { HTTPStubProtocol.state.reset(host: pairClientRelayHost) }
+        let pairURL = try Self.directPairURL(candidates: [
+            PairCandidate(address: "192.168.0.10", port: 7657),
+            PairCandidate(address: "192.168.0.20", port: 7657),
+            PairCandidate(address: "192.168.0.30", port: 7657),
+        ])
+        let transport = FakeLANPairTransport(prepareOutcomes: Array(repeating: .hang, count: 6))
+        let client = PairClient(
+            session: Self.relayFailureSession(status: 503),
+            lanTransport: transport,
+            clientInfo: pairClientInfo,
+            directDialStagger: .seconds(2)
+        )
+
+        let task = Task {
+            try await client.pair(
+                pairURL: pairURL,
+                deviceLabel: "test phone",
+                relayEndpoint: Self.relayEndpoint
+            )
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        task.cancel()
+        do {
+            _ = try await task.value
+            Issue.record("Expected CancellationError")
+        } catch is CancellationError {
+        } catch {
+            Issue.record("Expected CancellationError, got \(error)")
+        }
+
+        #expect(await transport.prepares.map(\.host) == ["192.168.0.10"])
+        #expect(await transport.requests.isEmpty)
+    }
+
+    @Test func localNetworkDeniedNamesTheCauseOnAOneAddressLink() async throws {
+        defer { HTTPStubProtocol.state.reset(host: pairClientRelayHost) }
+        let pairURL = try Self.directPairURL(candidates: [
+            PairCandidate(address: "192.168.4.61", port: 7657),
+        ])
+        let transport = FakeLANPairTransport(prepareOutcomes: [
+            .error(InnerTLSError.localNetworkDenied),
+            .error(InnerTLSError.localNetworkDenied),
+        ])
+        let client = PairClient(
+            session: Self.relayFailureSession(status: 503),
+            lanTransport: transport,
+            clientInfo: pairClientInfo
+        )
+
+        await expectPairError(.localNetworkDenied) {
+            _ = try await client.pair(
+                pairURL: pairURL,
+                deviceLabel: "test phone",
+                relayEndpoint: Self.relayEndpoint
+            )
+        }
+    }
+
+    @Test func localNetworkDeniedOutranksSilentAddressesButNotAnotherJournal() async throws {
+        defer { HTTPStubProtocol.state.reset(host: pairClientRelayHost) }
+        let pairURL = try Self.directPairURL(candidates: [
+            PairCandidate(address: "192.168.4.61", port: 7657),
+            PairCandidate(address: "10.0.0.5", port: 7657),
+        ])
+        let denied = FakeLANPairTransport(prepareOutcomes: [
+            .error(InnerTLSError.localNetworkDenied),
+            .error(FakeLANPairError.unreachable),
+            .error(InnerTLSError.localNetworkDenied),
+            .error(FakeLANPairError.unreachable),
+        ])
+        let deniedClient = PairClient(
+            session: Self.relayFailureSession(status: 503),
+            lanTransport: denied,
+            clientInfo: pairClientInfo
+        )
+        await expectPairError(.localNetworkDenied) {
+            _ = try await deniedClient.pair(
+                pairURL: pairURL,
+                deviceLabel: "test phone",
+                relayEndpoint: Self.relayEndpoint
+            )
+        }
+
+        let mismatched = FakeLANPairTransport(prepareOutcomes: [
+            .error(InnerTLSError.localNetworkDenied),
+            .error(InnerTLSError.caFingerprintMismatch),
+            .error(InnerTLSError.localNetworkDenied),
+            .error(FakeLANPairError.unreachable),
+        ])
+        let mismatchedClient = PairClient(
+            session: Self.relayFailureSession(status: 503),
+            lanTransport: mismatched,
+            clientInfo: pairClientInfo
+        )
+        await expectPairError(.lanCandidatesExhausted(sawCAFingerprintMismatch: true)) {
+            _ = try await mismatchedClient.pair(
+                pairURL: pairURL,
+                deviceLabel: "test phone",
+                relayEndpoint: Self.relayEndpoint
+            )
+        }
+    }
+
     @Test func perCandidateDialTimeoutFailsFastWhenNoCandidatesRemain() async throws {
         defer { HTTPStubProtocol.state.reset(host: pairClientRelayHost) }
         let pairURL = try Self.directPairURL(candidates: [

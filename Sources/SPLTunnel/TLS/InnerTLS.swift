@@ -32,6 +32,9 @@ public enum InnerTLSError: Error, Equatable, Sendable {
     case sendFailed(String)
     case receiveFailed(String)
     case closed
+    /// The system did not let this app reach the local network: the owner has turned Local
+    /// Network access off for it. Only a direct pairing dial reports this.
+    case localNetworkDenied
 }
 
 public actor InnerTLS {
@@ -150,19 +153,31 @@ public actor InnerTLS {
         let parameters = makeLANParameters(tls: options, host: host, unpinnedInterface: unpinnedInterface)
         let dialHost = await NAT64Synthesis.dialHost(host, port: nwPort.rawValue)
         let connection = NWConnection(host: dialHost, port: nwPort, using: parameters)
+        // why: when the owner has turned Local Network access off for this app, the system
+        // holds the connection unsatisfied and names that reason on its path. Nothing else
+        // says so, and it is the one cause of a failed pairing the owner can fix in Settings.
+        let localNetworkDenial = LocalNetworkDenial()
+        connection.pathUpdateHandler = { path in
+            if path.status == .unsatisfied, path.unsatisfiedReason == .localNetworkDenied {
+                localNetworkDenial.mark()
+            }
+        }
         let startedAt = ContinuousClock.now
         do {
             try await startAndWaitReady(connection)
-        } catch let error as InnerTLSError {
+        } catch {
+            let deniedLocalNetwork = localNetworkDenial.marked
+                || connection.currentPath?.unsatisfiedReason == .localNetworkDenied
             connection.cancel()
             if let reason = verifyFailure.reason {
                 throw reason
             }
-            throw error
-        } catch {
-            connection.cancel()
-            if let reason = verifyFailure.reason {
-                throw reason
+            if deniedLocalNetwork {
+                logger.notice("pairing dial unsatisfied reason=\("local_network_denied", privacy: .public)")
+                throw InnerTLSError.localNetworkDenied
+            }
+            if let error = error as? InnerTLSError {
+                throw error
             }
             throw innerTLSError(for: error)
         }
@@ -605,6 +620,20 @@ private final class TLSVerifyFailure: @unchecked Sendable {
                 value = reason
             }
         }
+    }
+}
+
+private final class LocalNetworkDenial: @unchecked Sendable {
+    // why: NWConnection path callbacks run on a dispatch queue while the dial awaits its state.
+    private let lock = NSLock()
+    private var value = false
+
+    var marked: Bool {
+        lock.withLock { value }
+    }
+
+    func mark() {
+        lock.withLock { value = true }
     }
 }
 
