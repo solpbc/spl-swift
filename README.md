@@ -2,9 +2,9 @@
 
 The SPL (**solstone private link**) client library for Apple platforms, as a Swift package. Module name: **`SPLTunnel`**.
 
-SPL is the encrypted connection between a [solstone](https://solstone.app) observer app and the owner's journal: mutual TLS with a pairing-minted client certificate, carried over a direct LAN connection or a WebSocket relay when no direct path exists. This package implements the client side end to end: pair-link parsing and the pairing ceremony, candidate racing, inner mTLS, stream multiplexing with flow control, device-token refresh, keychain-stored pairing state, and the local loopback proxy that carries application HTTP over the tunnel.
+SPL is the encrypted connection between a [solstone](https://solstone.app) app and the owner's journal: mutual TLS with a pairing-minted client certificate, carried over a direct LAN connection or a WebSocket relay when no direct path exists. This package implements the client side end to end: pair-link parsing and the pairing ceremony, candidate racing, inner mTLS, stream multiplexing with flow control, device-token refresh, keychain-stored pairing state, and the local loopback proxy that carries application HTTP over the tunnel.
 
-The wire protocol is specified in the [`proto/` directory of solpbc/spl](https://github.com/solpbc/spl/tree/main/proto). Those documents are the source of truth for all wire behavior here. Conformance tests cite the exact proto line ranges they pin, including direct pair-link local-address refusal, and the remaining client-surface gaps are documented explicitly: the undocumented 0x05 multi-candidate pair-link form and RESET receiver payload-length tolerance where the framing doc is silent.
+The wire protocol is specified in the [`proto/` directory of solpbc/spl](https://github.com/solpbc/spl/tree/main/proto). Those documents are the source of truth for all wire behavior here. Conformance tests cite the exact proto line ranges they pin, including direct pair-link reserved-address refusal, and the remaining client-side gap is documented explicitly: RESET receiver payload-length tolerance where the framing doc is silent.
 
 ## Status
 
@@ -18,7 +18,7 @@ Alpha. This package is the shared successor to the tunnel implementations previo
 
 ## Journal marks
 
-`SPLMark` is a separate product, so an app that doesn't draw a mark doesn't take it. `markFromJournalID(_:)` is byte-identical to `spl_core::mark::mark_from_jid`, proved on vectors `spl-core` generates (`scripts/mark-vectors`). It runs Argon2id with the locked 64 MiB, three-pass parameters, using the reference C implementation vendored in `Sources/CArgon2`, so call `deriveMark(fromJournalID:)` off the main thread, once, and keep the result. `CertChain.journalID(ofCAChainPEM:)` gives the id of a stored pairing's pinned CA, which is what a mark should come from: a direct pairing whose answer doesn't match the certificate its pin accepted throws `PairError.directInstanceMismatch` before anything is stored.
+`SPLMark` is a separate product, so an app that doesn't draw a mark doesn't take it. `markFromJournalID(_:)` is byte-identical to `spl_core::mark::mark_from_jid`, proved on vectors `spl-core` generates (`scripts/mark-vectors`). It runs Argon2id with the locked 64 MiB, three-pass parameters, using the reference C implementation vendored in `Sources/CArgon2`, so call `markFromJournalID(_:)` off the main thread (or `await deriveMark(fromJournalID:)`, which detaches for you), once, and keep the result. `CertChain.journalID(ofCAChainPEM:)` gives the id of a stored pairing's pinned CA, which is what a mark should come from: a direct pairing whose answer doesn't match the certificate its pin accepted throws `PairError.directInstanceMismatch` before anything is stored.
 
 ## Build and test
 
@@ -37,7 +37,7 @@ Platform differences are configuration, not conditionals. Consuming apps supply:
 - `KeychainPolicy` through `SPLKeychainStore(policy:)`, including `service`, `account`, optional `accessGroup`, `useDataProtectionKeychain`, and `accessibility`.
 - `SessionPolicy`, composed from `RacePolicy` and `KeepalivePolicy`, when `TunnelSession` or `TunnelSupervisor` needs non-default timing.
 - Apps that own their own reconnect loop drive `ReconnectBackoff` and `ProbeWatchdog` directly; protocol timing remains in the proto docs and conformance tests.
-- `SPLClientInfo`, whose `userAgent` provides the client app identifier for inner direct communication with the home server.
+- `SPLClientInfo`, whose `userAgent` provides the client app identifier for inner direct communication with the journal.
 
 ## Adapter guidance
 
@@ -45,7 +45,7 @@ The library reports connection progress through `TunnelState` and `stateUpdates`
 
 `LoopbackProxy(opener:)` accepts any `MuxStreamOpening` implementation, so apps can hand it a `TunnelSession` for a single connection lifecycle or a `TunnelSupervisor` when reconnect behavior should preserve the loopback port.
 
-The proxy speaks HTTP/1.1 and admits a local connection only when its first request carries the process's `LoopbackCapability` as a cookie. Any process on the machine can reach `127.0.0.1`, and what the proxy forwards reaches the journal as the paired device. Add `LoopbackCapability.process.cookieHeaderValue` to the `Cookie` header of URLSession requests to the proxy, with `httpShouldHandleCookies` off so the cookie store cannot replace it, and set `LoopbackCapability.process.httpCookie()` in a web view's cookie store before loading the journal. A connection without it gets a `403` carrying an `X-SPL-Loopback-Refused` header and never opens a tunnel stream.
+The proxy speaks HTTP/1.1 and admits a local connection only when its first request head carries an exact `Host: 127.0.0.1:<port>` for the bound listener port and the process's 256-bit `LoopbackCapability` cookie; once admitted, the proxy forwards the connection as a raw byte stream without re-parsing later HTTP requests. Any process on the machine can reach `127.0.0.1`, and what the proxy forwards reaches the journal as the paired device. Add `LoopbackCapability.process.cookieHeaderValue` to the `Cookie` header of URLSession requests to the proxy, with `httpShouldHandleCookies` off so the cookie store cannot replace it, and set `LoopbackCapability.process.httpCookie()` (which sets `SameSite=Strict` and `HttpOnly`) in a web view's cookie store before loading the journal. A connection that fails admission gets a `403` carrying an `X-SPL-Loopback-Refused` header (`bad_host`, `missing`, `mismatch`, or `oversize`) and never opens a tunnel stream.
 
 A web view's origin is `http://127.0.0.1:<port>`, so a new port means an empty HTTP cache and empty storage. An app that rebuilds its proxy on every reconnect can keep the origin with `start(preferredPort:)`: pass the port the last proxy had, and the proxy binds it if it can, retrying briefly while a just-stopped listener releases it, or else binds any free port. `stop()` returns once the listener has released its port, or after a short wait at most. The returned `LoopbackBinding` carries the port actually bound and, when it is not the preferred one, `fallback` says why. The caller's side of that contract:
 

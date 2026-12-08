@@ -11,7 +11,9 @@ import Testing
 /// preferred port is kept and how the proxy reports when it is not.
 @Suite("LoopbackProxy preferred port", .serialized)
 struct LoopbackProxyPreferredPortTests {
-    private static let request = Data("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: \(loopbackTestCapability.cookieHeaderValue)\r\n\r\n".utf8)
+    private static func request(port: UInt16) -> Data {
+        Data("GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nCookie: \(loopbackTestCapability.cookieHeaderValue)\r\n\r\n".utf8)
+    }
     private static let response = Data("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK".utf8)
 
     private static func makeProxy(preferredPortAttempt: Duration = LoopbackProxy.defaultPreferredPortAttempt) -> LoopbackProxy {
@@ -123,10 +125,19 @@ struct LoopbackProxyPreferredPortTests {
         let client = NWConnection(host: "127.0.0.1", port: try #require(NWEndpoint.Port(rawValue: port)), using: .tcp)
         defer { client.cancel() }
         try await startAndReturnReadyWaiter(client).wait()
-        try await LoopbackProxy.send(Data("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".utf8), to: client)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            client.send(
+                content: Data("GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\r\n".utf8),
+                contentContext: .finalMessage,
+                isComplete: true,
+                completion: .contentProcessed { error in
+                    if let error { continuation.resume(throwing: error) } else { continuation.resume() }
+                }
+            )
+        }
         let response = String(decoding: try await Self.readSome(from: client), as: UTF8.self)
         #expect(response.hasPrefix("HTTP/1.1 403 Forbidden\r\n"))
-        #expect(response.contains("\r\nX-SPL-Loopback-Refused: "))
+        #expect(response.contains("\r\nX-SPL-Loopback-Refused: missing\r\n"))
         client.cancel()
         await proxy.stop()
     }
@@ -148,7 +159,7 @@ struct LoopbackProxyPreferredPortTests {
         defer { client.cancel() }
         try await startAndReturnReadyWaiter(client).wait()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            client.send(content: request, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { error in
+            client.send(content: request(port: port), contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { error in
                 if let error { continuation.resume(throwing: error) } else { continuation.resume() }
             })
         }

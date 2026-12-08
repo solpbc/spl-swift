@@ -68,11 +68,13 @@ public struct LoopbackProxyStats: Sendable, Equatable {
     /// distinguishable from a genuine transport death, because both reach a
     /// URLSession client as `NSURLErrorNetworkConnectionLost` (-1005).
     public var streamLimitRefusals: Int
-    /// Local connections this proxy refused because their first request did
-    /// not carry the process's `LoopbackCapability`.
+    /// Local connections this proxy refused before opening a tunnel stream
+    /// (invalid or non-matching `Host`, missing or mismatched `LoopbackCapability`
+    /// cookie, malformed first request head, or an oversized head).
     ///
     /// Either another process on the machine knocked, or one of our own call
-    /// sites forgot the capability. Neither reached the tunnel.
+    /// sites sent an unexpected host or forgot the capability. Neither reached
+    /// the tunnel.
     public var capabilityRefusals: Int
 
     public init(
@@ -324,7 +326,7 @@ public actor LoopbackProxy {
         listener.stateUpdateHandler = { [weak self] state in
             switch state {
             case .ready:
-                if let port = listener.port?.rawValue {
+                if let port = listener.port?.rawValue, port != 0 {
                     waiter.complete(.success(port))
                 } else {
                     waiter.complete(.failure(LoopbackProxyError.listenerMissingPort))
@@ -343,13 +345,14 @@ public actor LoopbackProxy {
                 break
             }
         }
-        listener.newConnectionHandler = { [weak self] connection in
-            guard let proxy = self else {
+        listener.newConnectionHandler = { [weak self, weak listener] connection in
+            guard let proxy = self, let boundPort = listener?.port?.rawValue, boundPort != 0 else {
+                logger.notice("loopback connection cancelled: listener port unavailable")
                 connection.cancel()
                 return
             }
             Task {
-                await proxy.accept(connection: connection)
+                await proxy.accept(connection: connection, boundPort: boundPort)
             }
         }
 
@@ -378,7 +381,7 @@ public actor LoopbackProxy {
 
     // Diverges from the iOS origin: create and store in one actor turn so a
     // short-lived handler cannot remove before the task is recorded.
-    private func accept(connection: NWConnection) {
+    private func accept(connection: NWConnection, boundPort: UInt16) {
         let opener = self.opener
         let counters = self.counters
         let idleReclaimAfter = self.idleReclaimAfter
@@ -392,7 +395,8 @@ public actor LoopbackProxy {
                 counters: counters,
                 idleReclaimAfter: idleReclaimAfter,
                 onPeerStreamReset: onPeerStreamReset,
-                capability: capability
+                capability: capability,
+                boundPort: boundPort
             )
             self.removeConnectionTask(id)
         }
@@ -413,7 +417,8 @@ public actor LoopbackProxy {
         counters: LoopbackProxyCounters,
         idleReclaimAfter: Duration,
         onPeerStreamReset: PeerStreamResetObserver?,
-        capability: LoopbackCapability
+        capability: LoopbackCapability,
+        boundPort: UInt16
     ) async {
         var bytesIn = 0
         var bytesOut = 0
@@ -427,8 +432,9 @@ public actor LoopbackProxy {
         let firstRead: (Data, Bool)
         do {
             // Browser preconnections can remain idle. Allocate a remote stream only
-            // once this TCP connection has sent a request head carrying the
-            // capability, preserving every byte read so far.
+            // once this TCP connection has sent an admitted HTTP/1.x request head
+            // (exact loopback Host and capability cookie), preserving every byte read
+            // so far.
             var buffered = Data()
             admission: while true {
                 let (chunk, isComplete) = try await receive(from: connection)
@@ -436,16 +442,16 @@ public actor LoopbackProxy {
                 if let chunk {
                     buffered.append(chunk)
                 }
-                switch capability.admission(of: buffered) {
+                switch capability.admission(of: buffered, expectedPort: boundPort) {
                 case .admitted:
                     firstRead = (buffered, isComplete)
                     break admission
                 case .refused(let refusal):
                     // notice, not debug: a refusal is either a missed call site in
                     // our own app or another process knocking, and both must
-                    // survive to a post-hoc log read. Never the header values.
+                    // survive to a post-hoc log read. Never log header values or tokens.
                     counters.noteCapabilityRefusal()
-                    logger.notice("loopback connection refused: capability \(refusal.rawValue, privacy: .public)")
+                    logger.notice("loopback connection refused: reason=\(refusal.rawValue, privacy: .public)")
                     try? await send(forbiddenResponse(refusal), to: connection)
                     try? await sendEOF(to: connection)
                     if !isComplete {
@@ -679,15 +685,24 @@ public actor LoopbackProxy {
     }
 }
 
-/// What a connection without the capability gets back. It never reaches the
-/// tunnel: no stream is opened for it.
+/// What a connection that fails loopback admission gets back. It never reaches
+/// the tunnel: no stream is opened for it.
 ///
 /// A plain-text body, not an empty one: an empty 403 renders as a blank page in
 /// a web view, or is cancelled as an unshowable MIME type, and either way the
 /// refusal is invisible. The marker header lets a client tell this refusal from
-/// a journal 403.
+/// a journal 403. Neither the body nor any header reflects the rejected `Host`
+/// value or the capability token.
 private func forbiddenResponse(_ refusal: LoopbackRefusal) -> Data {
-    let body = "refused: this connection is missing the solstone app's local secret\n"
+    let body: String
+    switch refusal {
+    case .badHost:
+        body = "refused: invalid loopback request host\n"
+    case .missing, .mismatch:
+        body = "refused: this connection is missing the solstone app's local secret\n"
+    case .oversize:
+        body = "refused: request head exceeds limit\n"
+    }
     return Data((
         "HTTP/1.1 403 Forbidden\r\n"
             + "Content-Type: text/plain; charset=utf-8\r\n"

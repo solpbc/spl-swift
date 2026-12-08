@@ -202,11 +202,11 @@ struct LoopbackProxyTests {
 
     @Test func bidirectionalRoundTripThroughInMemoryOpener() async throws {
         // Loopback proxy must pump bidirectionally between TCP and MuxStream.
-        let request = Data("GET / HTTP/1.1\r\nHost: localhost\r\n\(admittingCookieLine)\r\n".utf8)
         let response = Data("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK".utf8)
         let opener = InMemoryLoopbackOpener(response: response)
 
         try await Self.withLoopbackProxy(opener: opener) { _, port in
+            let request = Data("GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\(admittingCookieLine)\r\n".utf8)
             let endpointPort = try #require(NWEndpoint.Port(rawValue: port))
             let client = NWConnection(host: "127.0.0.1", port: endpointPort, using: .tcp)
             defer {
@@ -246,10 +246,10 @@ struct LoopbackProxyTests {
     @Test func idlePreconnectionsDoNotConsumeRemoteStreamCapacity() async throws {
         // This capped opener is an eight-slot test fixture, not the current
         // Journal policy. Real TCP preconnections must not consume its slots.
-        let request = Data("GET / HTTP/1.1\r\nHost: localhost\r\n\(admittingCookieLine)\r\n".utf8)
         let response = Data("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK".utf8)
         let opener = CappedLoopbackOpener(limit: 8, response: response)
         try await Self.withLoopbackProxy(opener: opener) { proxy, port in
+            let request = Data("GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\(admittingCookieLine)\r\n".utf8)
             let endpointPort = try #require(NWEndpoint.Port(rawValue: port))
             var clients: [NWConnection] = []
             defer { for client in clients { client.cancel() } }
@@ -323,11 +323,11 @@ struct LoopbackProxyTests {
 
     @Test func firstChunkAndLaterChunkPreserveOrderBeforeHalfClose() async throws {
         // session.md: TCP EOF maps to stream CLOSE; response remains readable after it.
-        let first = Data("POST / HTTP/1.1\r\nHost: localhost\r\n\(admittingCookieLine)\r\nfirst body chunk".utf8)
         let second = Data("second request chunk".utf8)
         let response = Data("response after request EOF".utf8)
         let opener = InMemoryLoopbackOpener(response: response)
         try await Self.withLoopbackProxy(opener: opener) { _, port in
+            let first = Data("POST / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\(admittingCookieLine)\r\nfirst body chunk".utf8)
             let endpointPort = try #require(NWEndpoint.Port(rawValue: port))
             let client = NWConnection(host: "127.0.0.1", port: endpointPort, using: .tcp)
             defer { client.cancel() }
@@ -356,10 +356,10 @@ struct LoopbackProxyTests {
         // halves close. In this eight-slot fixture, eight idle persistent
         // connections therefore pin the full cap until reclamation; this
         // fixture does not declare the current Journal policy.
-        let request = Data("GET / HTTP/1.1\r\nHost: localhost\r\n\(admittingCookieLine)\r\n".utf8)
         let response = Data("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK".utf8)
         let opener = KeepAliveLoopbackOpener(limit: 8, response: response)
         try await Self.withLoopbackProxy(opener: opener, idleReclaimAfter: .milliseconds(1500)) { proxy, port in
+            let request = Data("GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\(admittingCookieLine)\r\n".utf8)
             let endpointPort = try #require(NWEndpoint.Port(rawValue: port))
             var clients: [NWConnection] = []
             defer { for client in clients { client.cancel() } }
@@ -393,10 +393,10 @@ struct LoopbackProxyTests {
         // The reclaim must never fire while the journal is still working: a
         // large ingest is silent on both halves for far longer than the
         // deadline, and killing it would be a worse bug than the one this fixes.
-        let request = Data("POST /ingest HTTP/1.1\r\nHost: localhost\r\n\(admittingCookieLine)\r\n".utf8)
         let response = Data("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK".utf8)
         let opener = KeepAliveLoopbackOpener(limit: 8, response: response, responseDelay: .milliseconds(900))
         try await Self.withLoopbackProxy(opener: opener, idleReclaimAfter: .milliseconds(200)) { proxy, port in
+            let request = Data("POST /ingest HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\(admittingCookieLine)\r\n".utf8)
             let endpointPort = try #require(NWEndpoint.Port(rawValue: port))
             let client = NWConnection(host: "127.0.0.1", port: endpointPort, using: .tcp)
             defer { client.cancel() }
@@ -411,9 +411,9 @@ struct LoopbackProxyTests {
         // A door that refuses stream nine resets it; the proxy used to cancel
         // the TCP connection and discard the reason, leaving the owner with an
         // unexplained -1005 and us with no record at all.
-        let request = Data("GET / HTTP/1.1\r\nHost: localhost\r\n\(admittingCookieLine)\r\n".utf8)
         let opener = ResettingLoopbackOpener(reason: .streamLimitExceeded, rawByte: 0x03)
         try await Self.withLoopbackProxy(opener: opener) { proxy, port in
+            let request = Data("GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\(admittingCookieLine)\r\n".utf8)
             let endpointPort = try #require(NWEndpoint.Port(rawValue: port))
             let client = NWConnection(host: "127.0.0.1", port: endpointPort, using: .tcp)
             defer { client.cancel() }
@@ -440,9 +440,9 @@ struct LoopbackProxyTests {
         // harness, same request, only the wire reason differs -- so a consumer
         // reading streamLimitRefusals can tell them apart, and one reading the
         // deliberately reason-blind streamResets cannot.
-        let request = Data("GET / HTTP/1.1\r\nHost: localhost\r\n\(admittingCookieLine)\r\n".utf8)
         let opener = ResettingLoopbackOpener(reason: reason, rawByte: rawByte)
         try await Self.withLoopbackProxy(opener: opener) { proxy, port in
+            let request = Data("GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\(admittingCookieLine)\r\n".utf8)
             let endpointPort = try #require(NWEndpoint.Port(rawValue: port))
             let client = NWConnection(host: "127.0.0.1", port: endpointPort, using: .tcp)
             defer { client.cancel() }
@@ -460,13 +460,13 @@ struct LoopbackProxyTests {
         // reconnect, so its tally starts over while the owner's problem does
         // not. The observer is how a consumer writes a durable record at the
         // moment the refusal arrives.
-        let request = Data("GET / HTTP/1.1\r\nHost: localhost\r\n\(admittingCookieLine)\r\n".utf8)
         let opener = ResettingLoopbackOpener(reason: .streamLimitExceeded, rawByte: 0x03)
         let observed = OSAllocatedUnfairLock(initialState: [ResetReason]())
         try await Self.withLoopbackProxy(
             opener: opener,
             onPeerStreamReset: { reason in observed.withLock { $0.append(reason) } }
         ) { _, port in
+            let request = Data("GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\(admittingCookieLine)\r\n".utf8)
             let endpointPort = try #require(NWEndpoint.Port(rawValue: port))
             let client = NWConnection(host: "127.0.0.1", port: endpointPort, using: .tcp)
             defer { client.cancel() }
@@ -482,7 +482,6 @@ struct LoopbackProxyTests {
         // The negative control the contrast needs: a request that succeeds must
         // leave every refusal instrument at zero, or a nonzero reading proves
         // nothing.
-        let request = Data("GET / HTTP/1.1\r\nHost: localhost\r\n\(admittingCookieLine)\r\n".utf8)
         let response = Data("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK".utf8)
         let opener = InMemoryLoopbackOpener(response: response)
         let observed = OSAllocatedUnfairLock(initialState: [ResetReason]())
@@ -490,6 +489,7 @@ struct LoopbackProxyTests {
             opener: opener,
             onPeerStreamReset: { reason in observed.withLock { $0.append(reason) } }
         ) { proxy, port in
+            let request = Data("GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\(admittingCookieLine)\r\n".utf8)
             let endpointPort = try #require(NWEndpoint.Port(rawValue: port))
             let client = NWConnection(host: "127.0.0.1", port: endpointPort, using: .tcp)
             defer { client.cancel() }
@@ -521,6 +521,7 @@ struct LoopbackProxyTests {
 
         try await Self.withLoopbackProxy(opener: opener) { proxy, port in
             let endpointPort = try #require(NWEndpoint.Port(rawValue: port))
+            let request = Data("GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\(admittingCookieLine)\r\n".utf8)
             var clients: [NWConnection] = []
             clients.reserveCapacity(churnCount)
             defer {
@@ -533,7 +534,7 @@ struct LoopbackProxyTests {
                 let client = NWConnection(host: "127.0.0.1", port: endpointPort, using: .tcp)
                 clients.append(client)
                 try await startAndReturnReadyWaiter(client).wait()
-                try await LoopbackProxy.send(Data("GET / HTTP/1.1\r\n\(admittingCookieLine)\r\n".utf8), to: client)
+                try await LoopbackProxy.send(request, to: client)
             }
 
             // 200 real loopback connections need more than the 500 ms default: the
@@ -596,16 +597,30 @@ struct LoopbackProxyTests {
     }
 
     @Test(arguments: [
-        "GET /api/system/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-        "GET /api/system/status HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: spl_loopback=ffffffffffffffffffffffffffffffff\r\n\r\n",
-        "POST /api/push/register HTTP/1.1\r\nHost: evil.example\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n{}",
+        ("missing", "refused: this connection is missing the solstone app's local secret\n"),
+        ("mismatch", "refused: this connection is missing the solstone app's local secret\n"),
+        ("bad_host", "refused: invalid loopback request host\n"),
     ])
-    func aConnectionWithoutTheCapabilityIsRefusedBeforeAnyStreamOpens(request: String) async throws {
+    func aConnectionWithoutTheCapabilityIsRefusedBeforeAnyStreamOpens(
+        expectedReason: String,
+        expectedBody: String
+    ) async throws {
         // Another app or a web page on the same machine can reach this port.
-        // Without the capability it must get a refusal and never a tunnel
-        // stream: what a stream carries reaches the journal as the owner.
+        // Without a valid Host and the capability it must get a refusal and
+        // never a tunnel stream: what a stream carries reaches the journal as
+        // the owner.
         let opener = CappedLoopbackOpener(limit: 8, response: Data("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".utf8))
         try await Self.withLoopbackProxy(opener: opener) { proxy, port in
+            let request: String
+            switch expectedReason {
+            case "missing":
+                request = "GET /api/system/status HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\r\n"
+            case "mismatch":
+                let wrongToken = String(repeating: "f", count: 64)
+                request = "GET /api/system/status HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nCookie: spl_loopback=\(wrongToken)\r\n\r\n"
+            default:
+                request = "POST /api/push/register HTTP/1.1\r\nHost: evil.example\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n{}"
+            }
             let endpointPort = try #require(NWEndpoint.Port(rawValue: port))
             let client = NWConnection(host: "127.0.0.1", port: endpointPort, using: .tcp)
             defer { client.cancel() }
@@ -614,9 +629,10 @@ struct LoopbackProxyTests {
             let response = String(decoding: await Self.boundedResponse(from: client), as: UTF8.self)
             #expect(response.hasPrefix("HTTP/1.1 403 Forbidden\r\n"))
             #expect(response.contains("\r\nContent-Type: text/plain; charset=utf-8\r\n"))
-            #expect(response.contains("\r\nX-SPL-Loopback-Refused: "))
-            #expect(response.hasSuffix("\n") && !response.hasSuffix("\r\n\r\n"))
+            #expect(response.contains("\r\nX-SPL-Loopback-Refused: \(expectedReason)\r\n"))
+            #expect(response.hasSuffix("\r\n\r\n\(expectedBody)"))
             #expect(!response.contains(loopbackTestCapability.token))
+            #expect(!response.contains("evil.example"))
             // The proxy drains a refused client until it closes; close it.
             client.cancel()
             #expect(await waitUntil("refused handler completes") {
@@ -628,16 +644,130 @@ struct LoopbackProxyTests {
         }
     }
 
+    @Test(arguments: [
+        "bare_ip",
+        "wrong_port",
+        "localhost",
+        "userinfo",
+        "evil_example",
+        "duplicate_host",
+        "absolute_form_userinfo",
+    ])
+    func wrongHostRequestsAreRefusedWithBadHostEvenWithValidCapability(kind: String) async throws {
+        let opener = CappedLoopbackOpener(limit: 8, response: Data("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".utf8))
+        try await Self.withLoopbackProxy(opener: opener) { proxy, port in
+            let wrongPort: UInt16 = port == UInt16.max ? port - 1 : port + 1
+            let request: String
+            switch kind {
+            case "bare_ip":
+                request = "GET /api/system/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\(admittingCookieLine)\r\n"
+            case "wrong_port":
+                request = "GET /api/system/status HTTP/1.1\r\nHost: 127.0.0.1:\(wrongPort)\r\n\(admittingCookieLine)\r\n"
+            case "localhost":
+                request = "GET /api/system/status HTTP/1.1\r\nHost: localhost:\(port)\r\n\(admittingCookieLine)\r\n"
+            case "userinfo":
+                request = "GET /api/system/status HTTP/1.1\r\nHost: user@127.0.0.1:\(port)\r\n\(admittingCookieLine)\r\n"
+            case "evil_example":
+                request = "GET /api/system/status HTTP/1.1\r\nHost: evil.example\r\n\(admittingCookieLine)\r\n"
+            case "duplicate_host":
+                request = "GET /api/system/status HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\(admittingCookieLine)Host: evil.example\r\n\r\n"
+            default:
+                request = "GET http://user@127.0.0.1:\(port)/ HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\(admittingCookieLine)\r\n"
+            }
+            let endpointPort = try #require(NWEndpoint.Port(rawValue: port))
+            let client = NWConnection(host: "127.0.0.1", port: endpointPort, using: .tcp)
+            defer { client.cancel() }
+            try await startAndReturnReadyWaiter(client).wait()
+            try await LoopbackProxy.send(Data(request.utf8), to: client)
+            let response = String(decoding: await Self.boundedResponse(from: client), as: UTF8.self)
+            #expect(response.hasPrefix("HTTP/1.1 403 Forbidden\r\n"))
+            #expect(response.contains("\r\nContent-Type: text/plain; charset=utf-8\r\n"))
+            #expect(response.contains("\r\nX-SPL-Loopback-Refused: bad_host\r\n"))
+            #expect(response.hasSuffix("\r\n\r\nrefused: invalid loopback request host\n"))
+            #expect(!response.contains("missing the solstone app's local secret"))
+            #expect(!response.contains(loopbackTestCapability.token))
+            #expect(!response.contains("evil.example"))
+            #expect(!response.contains("user@"))
+            #expect(!response.contains("localhost"))
+            client.cancel()
+            #expect(await waitUntil("refused bad_host handler completes") {
+                await proxy.connectionTaskCount() == 0
+            })
+            #expect(await proxy.stats().capabilityRefusals == 1)
+            #expect(await opener.openCount() == 0)
+            #expect(await opener.capturedRequest().isEmpty)
+        }
+    }
+
+    @Test func crossBridgeDistinctCapabilitiesCannotReplayAcrossSimultaneousProxies() async throws {
+        let capA = LoopbackCapability(token: String(repeating: "a", count: 64))
+        let capB = LoopbackCapability(token: String(repeating: "b", count: 64))
+        let response = Data("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK".utf8)
+        let openerA = CappedLoopbackOpener(limit: 8, response: response)
+        let openerB = CappedLoopbackOpener(limit: 8, response: response)
+
+        try await Self.withLoopbackProxy(opener: openerA, capability: capA) { proxyA, portA in
+            try await Self.withLoopbackProxy(opener: openerB, capability: capB) { proxyB, portB in
+                // Replaying capB against proxyA is refused as mismatch with 0 mux opens.
+                let replayToA = Data("GET / HTTP/1.1\r\nHost: 127.0.0.1:\(portA)\r\nCookie: \(capB.cookieHeaderValue)\r\n\r\n".utf8)
+                let refusedA = String(decoding: try await Self.roundTrip(replayToA, port: portA), as: UTF8.self)
+                #expect(refusedA.hasPrefix("HTTP/1.1 403 Forbidden\r\n"))
+                #expect(refusedA.contains("\r\nX-SPL-Loopback-Refused: mismatch\r\n"))
+                #expect(await openerA.openCount() == 0)
+                #expect(await proxyA.stats().capabilityRefusals == 1)
+
+                // Replaying capA against proxyB is refused as mismatch with 0 mux opens.
+                let replayToB = Data("GET / HTTP/1.1\r\nHost: 127.0.0.1:\(portB)\r\nCookie: \(capA.cookieHeaderValue)\r\n\r\n".utf8)
+                let refusedB = String(decoding: try await Self.roundTrip(replayToB, port: portB), as: UTF8.self)
+                #expect(refusedB.hasPrefix("HTTP/1.1 403 Forbidden\r\n"))
+                #expect(refusedB.contains("\r\nX-SPL-Loopback-Refused: mismatch\r\n"))
+                #expect(await openerB.openCount() == 0)
+                #expect(await proxyB.stats().capabilityRefusals == 1)
+
+                // Each proxy still admits its own exact Host + own capability.
+                let ownA = Data("GET / HTTP/1.1\r\nHost: 127.0.0.1:\(portA)\r\nCookie: \(capA.cookieHeaderValue)\r\n\r\n".utf8)
+                #expect(try await Self.roundTrip(ownA, port: portA) == response)
+                #expect(await openerA.openCount() == 1)
+
+                let ownB = Data("GET / HTTP/1.1\r\nHost: 127.0.0.1:\(portB)\r\nCookie: \(capB.cookieHeaderValue)\r\n\r\n".utf8)
+                #expect(try await Self.roundTrip(ownB, port: portB) == response)
+                #expect(await openerB.openCount() == 1)
+            }
+        }
+    }
+
+    @Test func sharedCapabilityCannotReplayHostAcrossSimultaneousProxies() async throws {
+        let response = Data("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK".utf8)
+        let openerA = CappedLoopbackOpener(limit: 8, response: response)
+        let openerB = CappedLoopbackOpener(limit: 8, response: response)
+
+        try await Self.withLoopbackProxy(opener: openerA, capability: loopbackTestCapability) { _, portA in
+            try await Self.withLoopbackProxy(opener: openerB, capability: loopbackTestCapability) { proxyB, portB in
+                #expect(portA != portB)
+                let crossPort = Data("GET / HTTP/1.1\r\nHost: 127.0.0.1:\(portA)\r\n\(admittingCookieLine)\r\n".utf8)
+                let refused = String(decoding: try await Self.roundTrip(crossPort, port: portB), as: UTF8.self)
+                #expect(refused.hasPrefix("HTTP/1.1 403 Forbidden\r\n"))
+                #expect(refused.contains("\r\nX-SPL-Loopback-Refused: bad_host\r\n"))
+                #expect(await openerB.openCount() == 0)
+                #expect(await proxyB.stats().capabilityRefusals == 1)
+
+                let matchingPort = Data("GET / HTTP/1.1\r\nHost: 127.0.0.1:\(portB)\r\n\(admittingCookieLine)\r\n".utf8)
+                #expect(try await Self.roundTrip(matchingPort, port: portB) == response)
+                #expect(await openerB.openCount() == 1)
+            }
+        }
+    }
+
     @Test func aRefusedUploadReadsTheRefusalRatherThanAReset() async throws {
         // A client still writing a body when the proxy refuses must read the
         // 403. A body larger than the socket buffers stalls the client's write
         // unless the proxy keeps reading; without the drain a client that reads
         // only after writing never finishes sending and never sees the refusal.
         let body = Data(repeating: 0x42, count: 8 * 1024 * 1024)
-        var request = Data("POST /app/observer/ingest HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: \(body.count)\r\n\r\n".utf8)
-        request.append(body)
         let opener = CappedLoopbackOpener(limit: 8, response: Data())
         try await Self.withLoopbackProxy(opener: opener) { _, port in
+            var request = Data("POST /app/observer/ingest HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nContent-Length: \(body.count)\r\n\r\n".utf8)
+            request.append(body)
             let endpointPort = try #require(NWEndpoint.Port(rawValue: port))
             let client = NWConnection(host: "127.0.0.1", port: endpointPort, using: .tcp)
             defer { client.cancel() }
@@ -672,20 +802,22 @@ struct LoopbackProxyTests {
             let response = String(decoding: await Self.boundedResponse(from: client), as: UTF8.self)
             #expect(response.hasPrefix("HTTP/1.1 403 Forbidden\r\n"))
             #expect(response.contains("\r\nX-SPL-Loopback-Refused: oversize\r\n"))
+            #expect(response.hasSuffix("\r\n\r\nrefused: request head exceeds limit\n"))
+            #expect(!response.contains("missing the solstone app's local secret"))
             #expect(await opener.openCount() == 0)
         }
     }
 
     @Test func aSmallHeadAndALargeBodyInOneWriteAreAdmittedWhole() async throws {
         // The 16 KiB bound is the head's length. URLSession often writes a head
-        // and its body together, and bounding the bytes read instead would
-        // refuse every large upload.
+        // and its body together, and bounding the bytes read instead of the head
+        // would refuse every large upload.
         let body = Data(repeating: 0x5A, count: 48 * 1024)
-        var request = Data("POST /app/observer/ingest HTTP/1.1\r\nHost: 127.0.0.1\r\n\(admittingCookieLine)Content-Length: \(body.count)\r\n\r\n".utf8)
-        request.append(body)
         let response = Data("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK".utf8)
         let opener = InMemoryLoopbackOpener(response: response)
         try await Self.withLoopbackProxy(opener: opener) { proxy, port in
+            var request = Data("POST /app/observer/ingest HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\(admittingCookieLine)Content-Length: \(body.count)\r\n\r\n".utf8)
+            request.append(body)
             let endpointPort = try #require(NWEndpoint.Port(rawValue: port))
             let client = NWConnection(host: "127.0.0.1", port: endpointPort, using: .tcp)
             defer { client.cancel() }
@@ -709,11 +841,11 @@ struct LoopbackProxyTests {
         // One check per connection, by design: only the process that opened a
         // TCP connection can write into it. A later request is forwarded
         // byte-for-byte, never re-parsed.
-        let first = Data("GET /one HTTP/1.1\r\nHost: 127.0.0.1\r\n\(admittingCookieLine)\r\n".utf8)
         let second = Data("GET /two HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".utf8)
         let response = Data("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK".utf8)
         let opener = InMemoryLoopbackOpener(response: response)
         try await Self.withLoopbackProxy(opener: opener) { proxy, port in
+            let first = Data("GET /one HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\(admittingCookieLine)\r\n".utf8)
             let endpointPort = try #require(NWEndpoint.Port(rawValue: port))
             let client = NWConnection(host: "127.0.0.1", port: endpointPort, using: .tcp)
             defer { client.cancel() }
@@ -732,15 +864,15 @@ struct LoopbackProxyTests {
     }
 
     @Test func aHeadSplitAcrossWritesIsAdmittedAndForwardedByteForByte() async throws {
-        let parts = [
-            "POST /app/observer/ingest HTTP/1.1\r\nHost: 127.0.0.1\r\nCoo",
-            "kie: other=1; spl_loopback=\(loopbackTestCapability.token)",
-            "\r\nContent-Length: 4\r\n\r",
-            "\nbody",
-        ]
         let response = Data("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK".utf8)
         let opener = InMemoryLoopbackOpener(response: response)
         try await Self.withLoopbackProxy(opener: opener) { _, port in
+            let parts = [
+                "POST /app/observer/ingest HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nCoo",
+                "kie: other=1; spl_loopback=\(loopbackTestCapability.token)",
+                "\r\nContent-Length: 4\r\n\r",
+                "\nbody",
+            ]
             let endpointPort = try #require(NWEndpoint.Port(rawValue: port))
             let client = NWConnection(host: "127.0.0.1", port: endpointPort, using: .tcp)
             defer { client.cancel() }
@@ -791,13 +923,14 @@ struct LoopbackProxyTests {
         opener: any MuxStreamOpening,
         idleReclaimAfter: Duration = LoopbackProxy.defaultIdleReclaim,
         onPeerStreamReset: PeerStreamResetObserver? = nil,
+        capability: LoopbackCapability = loopbackTestCapability,
         operation: (LoopbackProxy, UInt16) async throws -> T
     ) async throws -> T {
         let proxy = LoopbackProxy(
             opener: opener,
             idleReclaimAfter: idleReclaimAfter,
             onPeerStreamReset: onPeerStreamReset,
-            capability: loopbackTestCapability
+            capability: capability
         )
         do {
             let port = try await proxy.start()
@@ -808,6 +941,15 @@ struct LoopbackProxyTests {
             await proxy.stop()
             throw error
         }
+    }
+
+    private static func roundTrip(_ request: Data, port: UInt16) async throws -> Data {
+        let endpointPort = try #require(NWEndpoint.Port(rawValue: port))
+        let client = NWConnection(host: "127.0.0.1", port: endpointPort, using: .tcp)
+        defer { client.cancel() }
+        try await startAndReturnReadyWaiter(client).wait()
+        try await sendFinal(request, to: client)
+        return await boundedResponse(from: client)
     }
 
     private static func sendFinal(_ data: Data, to connection: NWConnection) async throws {
@@ -878,7 +1020,9 @@ struct LoopbackProxyTests {
 
 private struct LoopbackTestError: Error, Sendable {}
 
-let loopbackTestCapability = LoopbackCapability(token: "0123456789abcdef0123456789abcdef")
+let loopbackTestCapability = LoopbackCapability(
+    token: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+)
 private let admittingCookieLine = "Cookie: \(loopbackTestCapability.cookieHeaderValue)\r\n"
 
 private func loopbackPairing(

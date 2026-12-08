@@ -277,7 +277,7 @@ struct IntegrationTests {
     private static func performUpload(payload: Data, proxyPort: UInt16, home: MockHome) async throws -> UploadObservation {
         await home.resetReceiveQueueHighWaterMark()
         await home.resetAppRequestBufferHighWaterMark()
-        let request = makeMultipartUploadRequest(payload: payload)
+        let request = makeMultipartUploadRequest(payload: payload, proxyPort: proxyPort)
         let beforeRSS = residentSetSize()
         let response = try await sendRawHTTPRequest(request, proxyPort: proxyPort)
         let afterRSS = residentSetSize()
@@ -337,7 +337,7 @@ struct IntegrationTests {
         try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 
-    private static func makeMultipartUploadRequest(payload: Data) -> Data {
+    private static func makeMultipartUploadRequest(payload: Data, proxyPort: UInt16) -> Data {
         let boundary = "spl-swift-integration-boundary"
 
         var body = Data()
@@ -348,7 +348,7 @@ struct IntegrationTests {
         body.append(Data("\r\n--\(boundary)--\r\n".utf8))
         let head = [
             "POST /app/observer/ingest HTTP/1.1",
-            "Host: 127.0.0.1",
+            "Host: 127.0.0.1:\(proxyPort)",
             "Cookie: \(LoopbackCapability.process.cookieHeaderValue)",
             "Content-Type: multipart/form-data; boundary=\(boundary)",
             "Content-Length: \(body.count)",
@@ -365,7 +365,7 @@ struct IntegrationTests {
     private static func sendRawHTTPRequest(path: String, proxyPort: UInt16) async throws -> HTTPResponse {
         let request = Data([
             "GET \(path) HTTP/1.1",
-            "Host: 127.0.0.1",
+            "Host: 127.0.0.1:\(proxyPort)",
             "Cookie: \(LoopbackCapability.process.cookieHeaderValue)",
             "Connection: close",
             "",
@@ -494,12 +494,7 @@ private enum PairingMode {
     }
 
     func instanceID(bundle: TestCA.Bundle) throws -> String {
-        switch self {
-        case .direct:
-            "test-instance"
-        case .relay:
-            try IntegrationTests.caJID(bundle: bundle)
-        }
+        try IntegrationTests.caJID(bundle: bundle)
     }
 }
 
