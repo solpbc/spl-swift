@@ -3,7 +3,7 @@
 # The five-target contract: install, test, ci, format, clean.
 # ci runs BOTH destinations (macOS native + iOS Simulator) plus hygiene gates.
 
-CI_IOS_DEST ?= platform=iOS Simulator,name=iPhone 17 Pro
+CI_IOS_DEST ?= platform=iOS Simulator,name=iPhone 17 Pro,OS=26.5
 
 .PHONY: install test test-ios ci ci-macos ci-ios hygiene format clean
 
