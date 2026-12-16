@@ -4,7 +4,7 @@
 # SPL authority definition bundle
 
 `bundle/` is a read-only, byte-identical copy of the seven-file pair-link
-definition bundle 10.1.0 from authority commit `b98dafbaa06b39e994aaee15184a7f6f5e62cae5`.
+definition bundle 10.1.1 from authority commit `8c8fe994b8ec6f98c8cc54176ace4bb3ee3ad9f7`.
 `bundle/manifest.json` is authoritative for the payload inventory and digests;
 `adoption.json` records this consumer's selected authority material.
 The conformance entry in `adoption.json` records the operations bound in CI:

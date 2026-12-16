@@ -296,9 +296,9 @@ private struct JournalIdentityCorpus {
 
 private extension JournalIdentityCorpus {
     enum Constants {
-        static let authorityCommit = "b98dafbaa06b39e994aaee15184a7f6f5e62cae5"
-        static let authorityManifestSHA256 = "ca96764eca08a186e504668f42b234ece1ba9429b2ae3734124829e44f530e64"
-        static let bundleSemver = "10.1.0"
+        static let authorityCommit = "8c8fe994b8ec6f98c8cc54176ace4bb3ee3ad9f7"
+        static let authorityManifestSHA256 = "4c6096fb94a70e56784ae66604b698ffb325bed49c4dbaa0165afa456e32287a"
+        static let bundleSemver = "10.1.1"
         static let bundleSchemaIdentity = "spl.pair-link-definition-bundle.schema.v1"
         static let adoptionSchemaVersion = 1
         static let consumerIdentifier = "solpbc/spl-swift"
